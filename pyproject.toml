@@ -1,0 +1,23 @@
+[project]
+name = "regra-e-regra"
+version = "0.1.0"
+description = "Assistente virtual do Residencial Aurora (Google ADK + FastAPI)"
+requires-python = ">=3.12"
+dependencies = [
+    "aiosqlite>=0.22.1",
+    "fastapi>=0.165.0",
+    "google-adk==2.15.1",
+    "python-dotenv>=1.2.4",
+    "uvicorn[standard]>=0.55.0",
+]
+
+[project.scripts]
+api = "aurora.serve:main"
+restaurar = "aurora.restore:main"
+
+[build-system]
+requires = ["uv_build>=0.9,<1"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "aurora"
