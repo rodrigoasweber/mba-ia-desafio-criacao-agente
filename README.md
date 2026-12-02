@@ -58,6 +58,10 @@ agente principal quando o assunto muda.
   - Id inexistente, de outra sessão ou já respondido → `rowcount = 0` → **409**, e nada é enviado ao ADK.
   - Só uma resposta aceita vira o `FunctionResponse(name="adk_request_confirmation", response={"confirmed": ...})` entregue ao Runner.
 - **Execução única** — mesmo que o ADK re-execute a tool, `criar_reserva` e `autorizar_visitante` (db.py) gravam com `origem = function_call_id`, e `origem` é `UNIQUE`. A mesma chamada nunca grava duas vezes.
+- **Confirmação nunca se perde** — `Assistente._recuperar_resposta` e `reconciliar_confirmacoes` (service.py) tratam o caso em que a resposta foi aceita mas a execução falhou, por exemplo com erro 429 do modelo ou queda do processo:
+  - Se a tool **ainda não processou** a resposta, a confirmação volta a ficar pendente (`db.reabrir_confirmacao`) e o morador pode responder de novo com o mesmo id. "Não processou" quer dizer: nenhuma gravação com aquela `origem` e nenhuma resposta da tool nos eventos depois da aprovação.
+  - Se a tool **já processou**, a confirmação fica respondida (`processada = 1`) e um reenvio recebe 409. A ação não roda duas vezes.
+  - Ao subir, a API reconcilia as respostas que ficaram pela metade por causa de uma queda.
 
 ### Garantia 2 — cada sessão pertence a um apartamento
 

@@ -92,7 +92,57 @@ class Assistente:
                     response={"confirmed": bool(confirmado)},
                 ))],
             )
-            return await self._executar_sem_lock(session_id, mensagem)
+            try:
+                resultado = await self._executar_sem_lock(session_id, mensagem)
+            except BaseException:
+                # Inclui CancelledError (cliente caiu, Ctrl+C no meio da execução).
+                await self._recuperar_resposta(session_id, confirmacao_id)
+                raise
+            db.marcar_processada(confirmacao_id)
+            return resultado
+
+    # ------------------------------------------------- confirmação perdida
+
+    async def _tool_processou(self, session_id: str, confirmacao_id: str) -> bool:
+        """A tool original já recebeu a resposta do morador?
+
+        Sim se (a) já gravou algo com origem = id da chamada original, ou
+        (b) há uma resposta dessa chamada nos eventos DEPOIS da resposta de
+        confirmação enviada pelo usuário (antes dela só existe o placeholder
+        "requires confirmation").
+        """
+        original = db.chamada_original(confirmacao_id)
+        if db.gravou_com_origem(original):
+            return True
+        sessao = await self.obter_sessao(session_id)
+        if sessao is None or not original:
+            return False
+        respondida = False
+        for evento in sessao.events:
+            respostas = evento.get_function_responses()
+            if evento.author == "user":
+                if any(r.id == confirmacao_id for r in respostas):
+                    respondida = True
+            elif respondida and any(r.id == original for r in respostas):
+                return True
+        return False
+
+    async def _recuperar_resposta(self, session_id: str, confirmacao_id: str) -> None:
+        try:
+            if await self._tool_processou(session_id, confirmacao_id):
+                db.marcar_processada(confirmacao_id)
+            elif db.reabrir_confirmacao(confirmacao_id, session_id):
+                logger.warning(
+                    "Execução falhou antes de processar a confirmação %s; ela "
+                    "voltou a ficar pendente.", confirmacao_id,
+                )
+        except Exception:  # a recuperação nunca deve mascarar o erro original
+            logger.exception("Falha ao recuperar a confirmação %s", confirmacao_id)
+
+    async def reconciliar_confirmacoes(self) -> None:
+        """Na subida da API: trata respostas interrompidas por queda do processo."""
+        for c in db.respostas_nao_processadas():
+            await self._recuperar_resposta(c["session_id"], c["id"])
 
     async def _executar(self, session_id: str, mensagem: types.Content) -> dict[str, Any]:
         async with self._locks[session_id]:
@@ -134,4 +184,6 @@ class Assistente:
             payload = (args.get("toolConfirmation") or {}).get("payload") or {}
             acao = payload.get("acao") or original.get("name") or "acao"
             detalhes = payload.get("detalhes") or original.get("args") or {}
-            db.registrar_confirmacao(chamada.id, session_id, acao, detalhes)
+            db.registrar_confirmacao(
+                chamada.id, session_id, acao, detalhes, original.get("id")
+            )

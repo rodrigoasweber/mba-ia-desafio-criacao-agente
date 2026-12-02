@@ -83,7 +83,9 @@ CREATE TABLE IF NOT EXISTS confirmacoes (
     status       TEXT NOT NULL DEFAULT 'pendente'
                  CHECK (status IN ('pendente', 'aprovada', 'negada')),
     criada_em    TEXT NOT NULL,
-    respondida_em TEXT
+    respondida_em TEXT,
+    chamada_original TEXT,
+    processada   INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ix_confirmacoes_sessao
     ON confirmacoes(session_id, status);
@@ -136,9 +138,22 @@ def inicializar() -> None:
     """Cria as tabelas; se o banco ainda não tem dados, carrega os iniciais."""
     with leitura() as conn:
         conn.executescript(SCHEMA)
+        _migrar(conn)
         vazio = conn.execute("SELECT COUNT(*) FROM areas").fetchone()[0] == 0
     if vazio:
         restaurar_dados()
+
+
+def _migrar(conn: sqlite3.Connection) -> None:
+    """Acrescenta colunas novas em bancos criados por versões anteriores."""
+    colunas = {r["name"] for r in conn.execute("PRAGMA table_info(confirmacoes)")}
+    if "chamada_original" not in colunas:
+        conn.execute("ALTER TABLE confirmacoes ADD COLUMN chamada_original TEXT")
+    if "processada" not in colunas:
+        # Respostas antigas já foram processadas: o default 1 preserva isso.
+        conn.execute(
+            "ALTER TABLE confirmacoes ADD COLUMN processada INTEGER NOT NULL DEFAULT 1"
+        )
 
 
 def _ler_json(nome: str) -> list[dict[str, Any]]:
@@ -153,6 +168,7 @@ def restaurar_dados() -> None:
     """
     with leitura() as conn:
         conn.executescript(SCHEMA)
+        _migrar(conn)
     with transacao() as conn:
         for tabela in ("reservas", "visitantes", "confirmacoes", "sessoes",
                        "areas", "apartamentos"):
@@ -368,13 +384,25 @@ def obter_sessao(session_id: str) -> dict[str, str] | None:
     return dict(row) if row else None
 
 
-def registrar_confirmacao(id_: str, session_id: str, acao: str, detalhes: dict) -> None:
+def registrar_confirmacao(
+    id_: str, session_id: str, acao: str, detalhes: dict, chamada_original: str | None
+) -> None:
     with transacao() as conn:
         conn.execute(
-            "INSERT OR IGNORE INTO confirmacoes (id, session_id, acao, detalhes, criada_em)"
-            " VALUES (?, ?, ?, ?, ?)",
-            (id_, session_id, acao, json.dumps(detalhes, ensure_ascii=False), _agora()),
+            "INSERT OR IGNORE INTO confirmacoes"
+            " (id, session_id, acao, detalhes, chamada_original, criada_em)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (id_, session_id, acao, json.dumps(detalhes, ensure_ascii=False),
+             chamada_original, _agora()),
         )
+
+
+def chamada_original(id_: str) -> str | None:
+    with leitura() as conn:
+        row = conn.execute(
+            "SELECT chamada_original FROM confirmacoes WHERE id = ?", (id_,)
+        ).fetchone()
+    return row["chamada_original"] if row else None
 
 
 def confirmacoes_pendentes(session_id: str) -> list[dict[str, Any]]:
@@ -404,4 +432,49 @@ def responder_confirmacao(id_: str, session_id: str, confirmado: bool) -> bool:
             ("aprovada" if confirmado else "negada", _agora(), id_, session_id),
         )
         return cur.rowcount == 1
+
+
+# Recuperação de "confirmação perdida": a resposta foi aceita (pendente ->
+# aprovada/negada), mas a execução falhou antes de a tool processar a resposta
+# (ex.: erro 429 do modelo, queda do processo). Nesse caso a confirmação volta a
+# ficar pendente, para o morador poder responder de novo com o mesmo id.
+
+
+def marcar_processada(id_: str) -> None:
+    with transacao() as conn:
+        conn.execute("UPDATE confirmacoes SET processada = 1 WHERE id = ?", (id_,))
+
+
+def reabrir_confirmacao(id_: str, session_id: str) -> bool:
+    """Volta para 'pendente' uma resposta aceita que a tool nunca processou."""
+    with transacao() as conn:
+        cur = conn.execute(
+            "UPDATE confirmacoes SET status = 'pendente', respondida_em = NULL"
+            " WHERE id = ? AND session_id = ? AND status <> 'pendente'"
+            " AND processada = 0",
+            (id_, session_id),
+        )
+        return cur.rowcount == 1
+
+
+def respostas_nao_processadas() -> list[dict[str, str]]:
+    with leitura() as conn:
+        rows = conn.execute(
+            "SELECT c.id, c.session_id, c.chamada_original, s.user_id"
+            " FROM confirmacoes c JOIN sessoes s ON s.session_id = c.session_id"
+            " WHERE c.status <> 'pendente' AND c.processada = 0"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def gravou_com_origem(origem: str | None) -> bool:
+    """A tool já gravou algo para essa chamada? (reserva ou visitante)."""
+    if not origem:
+        return False
+    with leitura() as conn:
+        return conn.execute(
+            "SELECT 1 FROM reservas WHERE origem = ?"
+            " UNION ALL SELECT 1 FROM visitantes WHERE origem = ?",
+            (origem, origem),
+        ).fetchone() is not None
 

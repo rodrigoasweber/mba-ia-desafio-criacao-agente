@@ -34,6 +34,7 @@ def criar_app(assistente: Assistente | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         db.inicializar()
         app.state.assistente = assistente or Assistente()
+        await app.state.assistente.reconciliar_confirmacoes()
         yield
         await app.state.assistente.fechar()
 
